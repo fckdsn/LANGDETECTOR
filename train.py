@@ -32,9 +32,9 @@ from sklearn.metrics import (
     roc_curve,
     top_k_accuracy_score,
 )
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder, label_binarize
 
+from audit import top_confusions
 from config import (
     CHAR_NGRAM_RANGE,
     LANGUAGE_INFO,
@@ -44,7 +44,6 @@ from config import (
     OUTPUT_DIR,
     RANDOM_STATE,
     REPORTS_DIR,
-    TEST_SIZE,
     VECTORIZER_FIT_SAMPLES,
     WORD_NGRAM_RANGE,
     language_name,
@@ -119,16 +118,16 @@ def _stratified_subsample(texts, labels, max_total, random_state=RANDOM_STATE):
 
 
 def extract_features(texts, labels=None):
-    """Buduje macierz cech: TF-IDF na n-gramach znakowych i slownych.
+    """Buduje macierz cech TF-IDF. ``texts`` to wylacznie zbior treningowy.
 
-    N-gramy znakowe zaczynaja sie od unigramow - pojedynczy znak niesie w tym
-    zadaniu duzo informacji, bo od razu identyfikuje pismo (np. hiragana, kana,
-    dewanagari). Tokenizacja slowna rozbija pisma bez spacji (chinski, japonski,
-    tajski) na znak bazowy z jego znakami kombinujacymi, a abugidy ze spacjami
-    (dewanagari, bengalski, tamilski) zostawia jako cale slowa wraz z matrami.
+    Test przekazuje sie pozniej do ``transform_features``: slownik n-gramow i IDF
+    nie widza dokumentow testowych. N-gramy znakowe zaczynaja sie od unigramow,
+    bo pojedynczy znak identyfikuje pismo. Tokenizacja slowna rozbija pisma bez
+    spacji na znak bazowy z jego znakami kombinujacymi, a abugidy ze spacjami
+    zostawia jako cale slowa wraz z matrami.
     """
-    _header("EKSTRAKCJA CECH")
-    print(f"  Liczba tekstow: {len(texts)}")
+    _header("EKSTRAKCJA CECH (TYLKO ZBIOR TRENINGOWY)")
+    print(f"  Liczba tekstow treningowych: {len(texts)}")
 
     fit_texts = _stratified_subsample(texts, labels, VECTORIZER_FIT_SAMPLES)
     if len(fit_texts) < len(texts):
@@ -172,6 +171,15 @@ def extract_features(texts, labels=None):
     X = csr_matrix(hstack([X_char, X_word]))
     print(f"    Lacznie cech: {X.shape[1]}, gestosc: {X.nnz / (X.shape[0] * X.shape[1]):.5f}")
     return X, (char_vectorizer, word_vectorizer)
+
+
+def transform_features(vectorizers, texts):
+    """Przeksztalca tekst juz nauczonym TF-IDF, bez zmiany slownika i IDF."""
+    char_vectorizer, word_vectorizer = vectorizers
+    return csr_matrix(hstack([
+        char_vectorizer.transform(texts),
+        word_vectorizer.transform(texts),
+    ]))
 
 
 # --- Analiza eksploracyjna ---------------------------------------------------
@@ -503,27 +511,46 @@ def _plot_model_comparison(results, output_dir=OUTPUT_DIR):
 
 # --- Porownanie algorytmow ---------------------------------------------------
 
-def compare_models(X, y, model_names=None, test_size=TEST_SIZE, keep_candidates=False):
-    """Trenuje i ocenia kolejne algorytmy na tym samym podziale danych."""
+def _encode_fixed_split(y_train, y_test):
+    """Koder etykiet uczy sie tylko na train. Klasy spoza train wypadaja z testu."""
+    label_encoder = LabelEncoder()
+    y_train_enc = label_encoder.fit_transform(y_train)
+    known = set(label_encoder.classes_)
+    mask = np.array([label in known for label in y_test])
+    y_test_kept = [label for label, keep in zip(y_test, mask) if keep]
+    y_test_enc = (
+        label_encoder.transform(y_test_kept) if y_test_kept else np.array([], dtype=int)
+    )
+    return label_encoder, y_train_enc, y_test_enc, mask
+
+
+def compare_models(X_train, y_train, X_test, y_test, model_names=None,
+                   keep_candidates=False):
+    """Trenuje kazdy algorytm na tym samym train i ocenia na tym samym tescie."""
     model_names = resolve_model_names(model_names)
 
     _header("POROWNANIE ALGORYTMOW UCZENIA MASZYNOWEGO")
 
-    X, y, _ = _drop_rare_classes(X, y)
-    label_encoder = LabelEncoder()
-    y_enc = label_encoder.fit_transform(y)
+    label_encoder, y_train_enc, y_test_enc, mask = _encode_fixed_split(y_train, y_test)
+    if not mask.all():
+        missing = sorted({label for label, keep in zip(y_test, mask) if not keep})
+        print(f"  Pominieto klasy nieobecne w train: {', '.join(missing)}")
+        X_test = X_test[mask]
+    if X_test.shape[0] == 0:
+        raise RuntimeError("Zbior testowy nie zawiera klas obecnych w treningu.")
+
     classes = list(label_encoder.classes_)
     n_classes = len(classes)
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y_enc, test_size=test_size, random_state=RANDOM_STATE, stratify=y_enc
-    )
+    y_train = y_train_enc
+    y_test = y_test_enc
 
     print(f"  Klasy:             {n_classes}")
     print(f"  Zbior treningowy:  {X_train.shape[0]} probek")
     print(f"  Zbior testowy:     {X_test.shape[0]} probek")
     print(f"  Cechy:             {X_train.shape[1]}")
     print(f"  Algorytmy:         {', '.join(model_names)}")
+    print("  Podzial:           wspolny dla wszystkich modeli, random_state="
+          f"{RANDOM_STATE}")
 
     results = []
     best = None
@@ -677,9 +704,14 @@ def _write_comparison_report(results, n_classes, train_shape, n_test):
 
 # --- Model jezyka ------------------------------------------------------------
 
-def train_language_model(X, y, model_names=None, keep_candidates=False):
-    """Porownuje algorytmy i zapisuje najlepszy jako model produkcyjny."""
-    comparison = compare_models(X, y, model_names, keep_candidates=keep_candidates)
+def train_language_model(X_train, y_train, X_test, y_test, model_names=None,
+                         keep_candidates=False, leakage_report=None):
+    """Porownuje algorytmy na ustalonym podziale i zapisuje najlepszy model."""
+    comparison = compare_models(
+        X_train, y_train, X_test, y_test,
+        model_names=model_names,
+        keep_candidates=keep_candidates,
+    )
 
     best = comparison['best']
     classes = comparison['classes']
@@ -724,6 +756,27 @@ def train_language_model(X, y, model_names=None, keep_candidates=False):
         f'Macierz pomylek - detekcja jezyka ({best["label"]})',
         os.path.join(OUTPUT_DIR, 'confusion_matrix_language.png'),
     )
+    confusions = top_confusions(y_test, best['y_pred'], classes)
+    confusion_path = os.path.join(REPORTS_DIR, 'top_confusions.txt')
+    with open(confusion_path, 'w', encoding='utf-8') as handle:
+        handle.write("NAJCZESTSZE POMYLKI KLASYFIKACJI\n")
+        handle.write("=" * 70 + "\n")
+        if not confusions:
+            handle.write("Brak pomylek poza przekatna.\n")
+        for count, source, target in confusions:
+            handle.write(f"{count:>6}  {source} -> {target}\n")
+    print(f"  Najczestsze pomylki: {confusion_path}")
+    if confusions:
+        preview = ", ".join(f"{src}->{dst} ({count})" for count, src, dst in confusions[:5])
+        print(f"    {preview}")
+    best_report = os.path.join(REPORTS_DIR, f"classification_report_{best['name']}.txt")
+    with open(best_report, 'a', encoding='utf-8') as handle:
+        handle.write("\nNAJCZESTSZE POMYLKI\n")
+        if not confusions:
+            handle.write("Brak pomylek poza przekatna.\n")
+        for count, source, target in confusions:
+            handle.write(f"{count:>6}  {source} -> {target}\n")
+
     _plot_per_language_f1(y_test, best['y_pred'], classes)
     _plot_roc_curves(y_test, best['y_proba'], classes)
 
@@ -737,6 +790,14 @@ def train_language_model(X, y, model_names=None, keep_candidates=False):
             'comparison': comparison['results'],
             'n_classes': len(classes),
             'trained_at': pd.Timestamp.now().isoformat(),
+            'random_state': RANDOM_STATE,
+            'vectorizer_fit_on': 'train',
+            'svm_calibration': 'softmax_fixed_temperature',
+            'leakage': leakage_report or {},
+            'top_confusions': [
+                {'count': count, 'true': source, 'predicted': target}
+                for count, source, target in confusions
+            ],
         },
         os.path.join(MODELS_DIR, 'model_metadata.pkl'),
     )
@@ -747,25 +808,23 @@ def train_language_model(X, y, model_names=None, keep_candidates=False):
 
 # --- Model pisma -------------------------------------------------------------
 
-def train_script_model(X, y, model_name='logistic_regression'):
-    """Osobny klasyfikator rozpoznajacy pismo (alfabet) tekstu.
+def train_script_model(X_train, y_train, X_test, y_test, model_name='logistic_regression'):
+    """Osobny klasyfikator pisma na tym samym podziale co model jezyka.
 
     Domyslnie regresja logistyczna, a nie SVM: rozpoznanie pisma jest zadaniem
     znacznie latwiejszym od rozpoznania jezyka, a softmax regresji daje
     prawdopodobienstwa nadajace sie do pokazania uzytkownikowi. Softmax na
-    marginesach SVM byłby dla 27 klas rozmyty i mylacy w interfejsie.
+    marginesach SVM bylby dla 27 klas rozmyty i mylacy w interfejsie.
     """
     _header("TRENOWANIE MODELU PISMA (ALFABETU)")
 
-    X, y, _ = _drop_rare_classes(X, y)
-    label_encoder = LabelEncoder()
-    y_enc = label_encoder.fit_transform(y)
+    label_encoder, y_train_enc, y_test_enc, mask = _encode_fixed_split(y_train, y_test)
+    X_test = X_test[mask]
+    if X_test.shape[0] == 0:
+        raise RuntimeError("Zbior testowy pisma nie zawiera klas obecnych w treningu.")
     classes = list(label_encoder.classes_)
     print(f"  Klasy pism ({len(classes)}): {', '.join(classes)}")
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y_enc, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=y_enc
-    )
+    y_train, y_test = y_train_enc, y_test_enc
 
     spec = get_spec(model_name)
     print(f"  Algorytm: {spec.label}")
@@ -808,20 +867,29 @@ def train_script_model(X, y, model_name='logistic_regression'):
 
 # --- Pelny potok -------------------------------------------------------------
 
-def train_complete_model(texts, labels, scripts, model_names=None,
-                         keep_candidates=False, run_eda=True):
+def train_complete_model(train_texts, train_labels, train_scripts,
+                         test_texts, test_labels, test_scripts,
+                         model_names=None, keep_candidates=False, run_eda=True,
+                         leakage_report=None):
     _header("PELNY TRENING SYSTEMU DETEKCJI JEZYKA I PISMA")
     start_time = pd.Timestamp.now()
+    print("  TF-IDF i slownik n-gramow ucza sie wylacznie na zbiorze treningowym.")
 
     if run_eda:
-        perform_eda(texts, labels, scripts)
+        perform_eda(train_texts, train_labels, train_scripts)
 
-    X, vectorizers = extract_features(texts, labels)
+    X_train, vectorizers = extract_features(train_texts, train_labels)
+    X_test = transform_features(vectorizers, test_texts)
 
     lang_model, lang_encoder, lang_metrics, comparison = train_language_model(
-        X, labels, model_names=model_names, keep_candidates=keep_candidates
+        X_train, train_labels, X_test, test_labels,
+        model_names=model_names,
+        keep_candidates=keep_candidates,
+        leakage_report=leakage_report,
     )
-    script_model, script_encoder, script_metrics = train_script_model(X, scripts)
+    script_model, script_encoder, script_metrics = train_script_model(
+        X_train, train_scripts, X_test, test_scripts,
+    )
 
     joblib.dump(vectorizers, os.path.join(MODELS_DIR, 'vectorizers.pkl'), compress=3)
     joblib.dump(LANGUAGE_INFO, os.path.join(MODELS_DIR, 'language_info.pkl'))

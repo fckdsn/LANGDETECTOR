@@ -4,10 +4,15 @@ from scipy.sparse import csr_matrix
 
 from train import (
     _drop_rare_classes,
+    _encode_fixed_split,
     _select_roc_languages,
     _stratified_subsample,
+    compare_models,
     evaluate_predictions,
     extract_features,
+    train_complete_model,
+    train_language_model,
+    transform_features,
 )
 
 MULTISCRIPT_TEXTS = [
@@ -64,6 +69,181 @@ def test_extract_features_separates_scripts():
     chinese = X[3].toarray()[0]
     thai = X[8].toarray()[0]
     assert float(np.dot(chinese, thai)) == 0.0
+
+
+def test_transform_features_does_not_learn_test_tokens():
+    """Slownik n-gramow powstaje wylacznie na train i nie rosnie przy tescie."""
+    train = ["hello world from london and paris"]
+    test = ["qwertyuiopasdf uniqueblob zzzyyy"]
+    _, vectorizers = extract_features(train, ["en"])
+    before = [set(vectorizer.vocabulary_) for vectorizer in vectorizers]
+    transform_features(vectorizers, test)
+    after = [set(vectorizer.vocabulary_) for vectorizer in vectorizers]
+    assert after == before
+    assert "uniqueblob" not in vectorizers[1].vocabulary_
+    assert "qwer" not in vectorizers[0].vocabulary_
+
+
+def test_top3_counts_true_class_when_argmax_is_wrong():
+    y_true = np.array([0, 1, 2, 3])
+    proba = np.zeros((4, 4))
+    for index in range(4):
+        proba[index, index] = 0.3
+        proba[index, (index + 1) % 4] = 0.6
+        proba[index, (index + 2) % 4] = 0.1
+    y_pred = np.argmax(proba, axis=1)
+    metrics = evaluate_predictions(y_true, y_pred, proba, n_classes=4)
+    assert metrics["accuracy"] == 0.0
+    assert metrics["top3_accuracy"] == 1.0
+
+
+def test_encode_fixed_split_drops_labels_missing_from_train():
+    _, _, y_test, mask = _encode_fixed_split(["en", "pl"], ["en", "de", "pl"])
+    assert list(mask) == [True, False, True]
+    assert list(y_test) == [0, 1] or set(y_test) <= {0, 1}
+    assert len(y_test) == 2
+
+
+def _redirect_training_output(monkeypatch, tmp_path):
+    reports = tmp_path / "reports"
+    candidates = tmp_path / "candidates"
+    reports.mkdir()
+    candidates.mkdir()
+    stored = {}
+
+    def dump(obj, path, compress=None):
+        stored[path] = obj
+
+    def load(path):
+        return stored[path]
+
+    monkeypatch.setattr("train.REPORTS_DIR", str(reports))
+    monkeypatch.setattr("train.CANDIDATES_DIR", str(candidates))
+    monkeypatch.setattr("train._plot_model_comparison", lambda *args, **kwargs: None)
+    monkeypatch.setattr("train.joblib.dump", dump)
+    monkeypatch.setattr("train.joblib.load", load)
+
+
+def test_compare_models_fits_every_algorithm_on_the_same_matrix(tmp_path, monkeypatch):
+    seen = []
+
+    def wrapped(name, **kwargs):
+        from models import build_model
+        model = build_model(name, **kwargs)
+        original = model.fit
+
+        def fit(X, y, *args, **kw):
+            seen.append(id(X))
+            return original(X, y, *args, **kw)
+
+        model.fit = fit
+        return model
+
+    _redirect_training_output(monkeypatch, tmp_path)
+    monkeypatch.setattr("train.build_model", wrapped)
+
+    matrix = csr_matrix(np.random.default_rng(0).random((40, 8)))
+    X_train, X_test = matrix[:32], matrix[32:]
+    y_train = ["en"] * 16 + ["pl"] * 16
+    y_test = ["en"] * 4 + ["pl"] * 4
+    compare_models(
+        X_train, y_train, X_test, y_test,
+        model_names=["naive_bayes", "complement_nb"],
+    )
+    assert seen == [id(X_train), id(X_train)]
+
+
+def test_train_language_model_saves_confusion_matrix_and_errors(tmp_path, monkeypatch):
+    reports = tmp_path / "reports"
+    models = tmp_path / "models"
+    candidates = models / "candidates"
+    output = tmp_path / "out"
+    for path in (reports, models, candidates, output):
+        path.mkdir(parents=True)
+    plotted = []
+
+    def remember_matrix(*args, **kwargs):
+        plotted.append(args[4])
+
+    monkeypatch.setattr("train.REPORTS_DIR", str(reports))
+    monkeypatch.setattr("train.MODELS_DIR", str(models))
+    monkeypatch.setattr("train.CANDIDATES_DIR", str(candidates))
+    monkeypatch.setattr("train.OUTPUT_DIR", str(output))
+    monkeypatch.setattr("train._plot_model_comparison", lambda *args, **kwargs: None)
+    monkeypatch.setattr("train._plot_confusion_matrix", remember_matrix)
+    monkeypatch.setattr("train._plot_per_language_f1", lambda *args, **kwargs: None)
+    monkeypatch.setattr("train._plot_roc_curves", lambda *args, **kwargs: None)
+
+    matrix = csr_matrix(np.random.default_rng(2).random((24, 6)))
+    train_language_model(
+        matrix[:20], ["en"] * 10 + ["pl"] * 10,
+        matrix[20:], ["en"] * 2 + ["pl"] * 2,
+        model_names=["naive_bayes"],
+        leakage_report={"exact_removed": 0, "near_removed": 0},
+    )
+    assert plotted == [str(output / "confusion_matrix_language.png")]
+    summary = (reports / "top_confusions.txt").read_text(encoding="utf-8")
+    assert "NAJCZESTSZE POMYLKI" in summary
+    report = (reports / "classification_report_naive_bayes.txt").read_text(encoding="utf-8")
+    assert "NAJCZESTSZE POMYLKI" in report
+    import joblib
+    metadata = joblib.load(models / "model_metadata.pkl")
+    assert metadata["vectorizer_fit_on"] == "train"
+    assert metadata["svm_calibration"] == "softmax_fixed_temperature"
+    assert metadata["random_state"] == 42
+    assert metadata["leakage"]["exact_removed"] == 0
+    assert "top_confusions" in metadata
+
+
+def test_complete_training_fits_tfidf_only_on_train(tmp_path, monkeypatch):
+    reports = tmp_path / "reports"
+    models = tmp_path / "models"
+    candidates = models / "candidates"
+    output = tmp_path / "out"
+    for path in (reports, models, candidates, output):
+        path.mkdir(parents=True)
+    monkeypatch.setattr("train.REPORTS_DIR", str(reports))
+    monkeypatch.setattr("train.MODELS_DIR", str(models))
+    monkeypatch.setattr("train.CANDIDATES_DIR", str(candidates))
+    monkeypatch.setattr("train.OUTPUT_DIR", str(output))
+    for name in (
+        "_plot_model_comparison",
+        "_plot_confusion_matrix",
+        "_plot_per_language_f1",
+        "_plot_roc_curves",
+    ):
+        monkeypatch.setattr("train." + name, lambda *args, **kwargs: None)
+
+    train_texts = [f"english news document number {i} from london" for i in range(6)]
+    train_texts += [f"русские новости номер {i} из москвы сегодня" for i in range(6)]
+    test_texts = [
+        "english news document number 9 from london uniqueblob",
+        "русские новости номер 9 из москвы сегодня",
+    ]
+    train_labels = ["en"] * 6 + ["ru"] * 6
+    test_labels = ["en", "ru"]
+    train_scripts = ["latin"] * 6 + ["cyrillic"] * 6
+    test_scripts = ["latin", "cyrillic"]
+    train_complete_model(
+        train_texts, train_labels, train_scripts,
+        test_texts, test_labels, test_scripts,
+        model_names=["naive_bayes"],
+        run_eda=False,
+    )
+    import joblib
+    _, word_vectorizer = joblib.load(models / "vectorizers.pkl")
+    assert "uniqueblob" not in word_vectorizer.vocabulary_
+
+
+def test_compare_models_ignores_test_labels_absent_from_train(tmp_path, monkeypatch):
+    _redirect_training_output(monkeypatch, tmp_path)
+    matrix = csr_matrix(np.random.default_rng(1).random((23, 6)))
+    result = compare_models(
+        matrix[:20], ["en"] * 10 + ["pl"] * 10,
+        matrix[20:], ["en", "de", "pl"],
+        model_names=["naive_bayes"],
+    )
+    assert result["n_test"] == 2
 
 
 # --- Podprobkowanie --------------------------------------------------------

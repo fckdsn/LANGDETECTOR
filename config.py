@@ -20,9 +20,9 @@ RANDOM_STATE = 42
 # Do rozpoznania jezyka wystarcza kilkaset znakow, a skracanie probek trzyma
 # slownik n-gramow w rozsadnych granicach pamieciowych.
 MAX_TEXT_CHARS = int(os.environ.get("LD_MAX_TEXT_CHARS", 1200))
-# Slownik n-gramow budujemy na warstwowej podprobce korpusu, a nastepnie
-# transformujemy caly zbior. Peak pamieci przy ~100 jezykach spada kilkukrotnie,
-# a dobor cech pozostaje reprezentatywny.
+# Slownik n-gramow budujemy na warstwowej podprobce ZBIORU TRENINGOWEGO
+# (po podziale, nigdy na tescie), a nastepnie transformujemy train i test.
+# Peak pamieci przy ~100 jezykach spada kilkukrotnie.
 VECTORIZER_FIT_SAMPLES = int(os.environ.get("LD_VECTORIZER_FIT_SAMPLES", 25000))
 
 # Minimalna dlugosc tekstu przyjmowana do klasyfikacji. Pisma bez odstepow
