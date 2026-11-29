@@ -24,10 +24,11 @@ class SoftmaxSVC(BaseEstimator, ClassifierMixin):
     ``LinearSVC`` skaluje sie na rzadkich macierzach o dziesiatkach tysiecy
     cech, ale nie udostepnia ``predict_proba``. Kalibracja Platta
     (``CalibratedClassifierCV``) wymagalaby walidacji krzyzowej dla kazdej z
-    ~100 klas, dlatego marginesy decyzyjne przeliczamy funkcja softmax. Wynik
-    jest monotoniczny wobec marginesow, wiec ranking klas i krzywe ROC sa
-    identyczne jak dla surowego SVM, a interfejs pozostaje zgodny z reszta
-    modeli.
+    ~100 klas, dlatego marginesy decyzyjne przeliczamy funkcja softmax.
+    Temperatura jest stala (nie estymujemy jej na zbiorze testowym ani na
+    etykietach), wiec kalibracja nie ma wycieku. Wynik jest monotoniczny wobec
+    marginesow, wiec ranking klas i krzywe ROC sa identyczne jak dla surowego
+    SVM, a interfejs pozostaje zgodny z reszta modeli.
     """
 
     def __init__(self, C=1.0, temperature=2.0, class_weight=None,

@@ -143,3 +143,14 @@ def test_softmax_svc_handles_binary_problem():
     probabilities = model.predict_proba(X)
     assert probabilities.shape == (X.shape[0], 2)
     assert np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-6)
+
+
+def test_softmax_temperature_is_fixed_and_proba_needs_no_labels():
+    """Temperatura nie jest estymowana na etykietach testu."""
+    X, y = toy_dataset()
+    model = SoftmaxSVC(temperature=2.0).fit(X[:80], y[:80])
+    assert model.temperature == 2.0
+    assert not hasattr(model, "temperature_")
+    probabilities = model.predict_proba(X[80:])
+    assert probabilities.shape == (20, 4)
+    assert np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-6)

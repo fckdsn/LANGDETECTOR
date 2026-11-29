@@ -5,6 +5,7 @@ Podkomendy:
     predict    rozpoznanie jezyka podanego tekstu (lub tryb interaktywny)
     autotest   ocena na zbiorze test_languages.txt
     report     tabela porownania algorytmow z ostatniego treningu
+    audit      kontrola pisma i zestawu niezaleznego od OSCAR
     languages  lista skonfigurowanych jezykow wedlug pisma
     models     lista dostepnych algorytmow
     gui        uruchomienie interfejsu graficznego
@@ -158,7 +159,119 @@ def cmd_report(args):
     for row in meta.get('comparison', []):
         print(f" {row['label']:<28}{row['accuracy']:>10.4f}{row['precision_weighted']:>11.4f}"
               f"{row['recall_weighted']:>9.4f}{row['f1_weighted']:>9.4f}{row['f1_macro']:>10.4f}")
+    leakage = meta.get("leakage") or {}
+    if leakage:
+        print(f" random_state:      {meta.get('random_state', leakage.get('random_state', 'n/d'))}")
+        print(f" TF-IDF uczony na:  {meta.get('vectorizer_fit_on', 'n/d')}")
+        print(f" Kalibracja SVM:    {meta.get('svm_calibration', 'n/d')}")
+        print(f" Usuniete kopie testu: dokladne {leakage.get('exact_removed', 0)}, "
+              f"bliskie {leakage.get('near_removed', 0)}")
+    confusions = meta.get("top_confusions") or []
+    if confusions:
+        print("-" * 78)
+        print(" Najczestsze pomylki:")
+        for row in confusions[:8]:
+            print(f"   {row['true']} -> {row['predicted']}: {row['count']}")
     print("=" * 78)
+    return 0
+
+
+def _print_script_checks():
+    from audit import script_gate_report
+    from preprocess import clean_text, detect_script
+
+    probes = [
+        ("latin", "The language of London and New York is English today"),
+        ("cyrillic", "Сегодня в Москве идёт снег и люди спешат домой"),
+        ("devanagari", "आज दिल्ली में मौसम बहुत अच्छा है और लोग बाहर हैं"),
+        ("han", "人工智能的快速发展改变了许多行业和技术"),
+        ("japanese", "機械学習は東京で広く使われています"),
+        ("arabic", "الذكاء الاصطناعي يغير العديد من الصناعات اليوم"),
+        ("hangul", "안녕하세요 오늘 서울의 날씨가 정말 좋습니다"),
+        ("thai", "วันนี้อากาศในกรุงเทพดีมากครับ"),
+        ("mixed", "hello world today привет мир сегодня"),
+    ]
+    print("\n Pismo (heurystyka Unicode)")
+    print("-" * 78)
+    failed = 0
+    for expected, text in probes:
+        detected = detect_script(text, threshold=0.6 if expected == "mixed" else 0.5)
+        ok = detected == expected
+        failed += not ok
+        print(f"  {expected:<12} wykryto {detected:<12} {'OK' if ok else 'FAIL'}")
+    digits = detect_script("1234567890")
+    emoji = detect_script("12345 😀😀 ###")
+    cleaned = clean_text("hello 😀 world ### today")
+    print(f"  liczby       wykryto {digits}")
+    print(f"  emoji/znaki  wykryto {emoji}")
+    print(f"  po czyszczeniu emoji: {cleaned}")
+    gate = script_gate_report("人工智能的快速发展")
+    print("  Krotki tekst han: "
+          f"pismo={gate['script']}, przyjety={gate['accepted']}, "
+          f"jako lacina bylby przyjety={gate['would_accept_as_latin']}")
+    return failed == 0 and digits == "unknown" and emoji == "unknown" and "😀" not in cleaned
+
+
+def cmd_audit(args):
+    from audit import (
+        REQUIRED_CATEGORIES,
+        SIMILAR_PAIRS,
+        evaluate_independent,
+        load_independent_cases,
+        summarize_independent,
+    )
+
+    cases = load_independent_cases(args.file)
+    print("=" * 78)
+    print(" AUDYT: PISMO I ZESTAW NIEZALEZNY OD OSCAR")
+    print("=" * 78)
+    by_category = {}
+    for case in cases:
+        by_category.setdefault(case["category"], set()).add(case["language"])
+    missing = [name for name in REQUIRED_CATEGORIES if name not in by_category]
+    print(f" Przypadki reczne: {len(cases)} w pliku {args.file}")
+    for name in REQUIRED_CATEGORIES:
+        langs = ", ".join(sorted(by_category.get(name, ()))) or "-"
+        print(f"   {name:<10} {langs}")
+    present = {case["language"] for case in cases if case["category"] == "similar"}
+    pairs_ok = True
+    for left, right in SIMILAR_PAIRS:
+        ok = left in present and right in present
+        pairs_ok = pairs_ok and ok
+        print(f"   para {left}/{right}: {'OK' if ok else 'BRAK'}")
+    scripts_ok = _print_script_checks()
+
+    if not pairs_ok:
+        print("\n Zestaw podobnych jezykow jest niepelny.")
+        return 1
+    if missing:
+        print(f"\n Brak kategorii: {', '.join(missing)}")
+        return 1
+    if not scripts_ok:
+        print("\n Heurystyka pisma nie przeszla probek kontrolnych.")
+        return 1
+
+    detector = _load_detector()
+    if detector is None:
+        print("\n Model jezyka nie jest wytrenowany, wiec przypadki reczne")
+        print(" zostaly tylko sprawdzone strukturalnie.")
+        print(" Uruchom: python main.py train")
+        return 0
+
+    rows = evaluate_independent(detector, cases)
+    summary = summarize_independent(rows)
+    print("\n Wynik na tekstach spoza OSCAR")
+    print("-" * 78)
+    for name in REQUIRED_CATEGORIES:
+        bucket = summary.get(name, {"total": 0, "correct": 0, "rejected": 0})
+        print(f"  {name:<10} {bucket['correct']}/{bucket['total']} "
+              f"poprawnych, odrzuconych przez prog dlugosci: {bucket['rejected']}")
+    print("\n Szczegoly")
+    for row in rows:
+        status = "OK" if row["correct"] else ("KROTKI" if row["rejected"] else "FAIL")
+        predicted = row["predicted"] or "-"
+        print(f"  {row['category']:<8} {row['expected']:<6} -> {predicted:<6} "
+              f"{row['script'] or '-':<10} {status}  {row['text'][:42]}")
     return 0
 
 
@@ -228,6 +341,9 @@ def build_parser():
     autotest.set_defaults(func=cmd_autotest)
 
     sub.add_parser('report', help='tabela porownania algorytmow').set_defaults(func=cmd_report)
+    audit = sub.add_parser('audit', help='kontrola pisma i zestawu spoza OSCAR')
+    audit.add_argument('--file', default='independent_cases.txt')
+    audit.set_defaults(func=cmd_audit)
     sub.add_parser('languages', help='lista jezykow wedlug pisma').set_defaults(func=cmd_languages)
     sub.add_parser('models', help='lista algorytmow').set_defaults(func=cmd_models)
     sub.add_parser('gui', help='interfejs graficzny').set_defaults(func=cmd_gui)

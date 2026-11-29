@@ -74,6 +74,16 @@ def test_predict_handles_complex_scripts(minimal_models, text, expected):
     assert conf > 0
 
 
+def test_misread_latin_rejects_short_han(monkeypatch):
+    """Bledne pismo lacinskie podnosi prog i odrzuca krotki tekst chinski."""
+    detector = LanguageDetector.__new__(LanguageDetector)
+    monkeypatch.setattr("predict.detect_script", lambda text: "latin")
+    lang, conf, preds = detector.predict("人工智能的快速发展")
+    assert lang is None
+    assert conf == 0
+    assert preds == []
+
+
 def test_short_cjk_text_is_accepted(minimal_models):
     """Kilkanascie ideogramow niesie tyle informacji, co dluzsze zdanie lacinskie."""
     lang, _, preds = minimal_models.predict("人工智能的快速发展改变行业")

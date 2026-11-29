@@ -1,0 +1,22 @@
+# source: handwritten, not OSCAR
+# format: category|language|text
+# short: zdania krotsze niz typowy dokument OSCAR, czesc ponizej progu dlugosci
+short|en|It is raining in London today now
+short|en|Too short
+short|zh|今天北京的天气很好
+short|zh|你好
+short|hi|आज दिल्ली में मौसम बहुत सुहावना है और लोग बाहर हैं
+short|ru|Сегодня в Москве идёт снег
+word|de|Donaudampfschifffahrtsgesellschaft
+word|ru|Привет
+word|zh|机器学习
+word|hi|अंतरराष्ट्रीयकरण
+typo|en|Ths sentense has sevral speling erors but it stays clearly English overall
+typo|ru|Севодня в Маскве идёт сильны дождь и люди спешат дамой после работы
+typo|pl|Dzis w Warszawe pada desz i ludzie spiesza sie do dommu po pracy
+similar|ru|Сегодня в Москве идёт сильный снег, а люди спешат домой после работы
+similar|uk|Сьогодні в Києві йде сильний сніг, а люди поспішають додому після роботи
+similar|pl|Dzisiaj w Warszawie pada silny śnieg, a ludzie spieszą się do domu po pracy
+similar|cs|Dnes v Praze padá silný sníh a lidé spěchají domů po práci večer
+mixed|mixed|Hello from London привет из Москвы today
+mixed|mixed|Machine learning 机器学习 is useful today
