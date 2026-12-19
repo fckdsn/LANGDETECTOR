@@ -139,7 +139,7 @@ def load_data(language, samples=None, timeout=90, min_len=None, max_chars=8000):
 
 
 def load_multiple_languages(languages=None, samples=None, timeout=90,
-                            write_report=True):
+                            write_report=True, report_dir=REPORTS_DIR):
     """Pobiera dane dla listy jezykow, pomijajac te nieobecne w korpusie."""
     if languages is None:
         languages = LANGUAGES
@@ -182,14 +182,14 @@ def load_multiple_languages(languages=None, samples=None, timeout=90,
         print(f"\nBez danych ({len(failed)}): {', '.join(failed)}")
 
     if write_report:
-        _write_load_report(stats, skipped, failed, by_script)
+        _write_load_report(stats, skipped, failed, by_script, report_dir)
 
     return all_data
 
 
-def _write_load_report(stats, skipped, failed, by_script):
-    os.makedirs(REPORTS_DIR, exist_ok=True)
-    path = os.path.join(REPORTS_DIR, 'dataset_composition.json')
+def _write_load_report(stats, skipped, failed, by_script, report_dir):
+    os.makedirs(report_dir, exist_ok=True)
+    path = os.path.join(report_dir, 'dataset_composition.json')
     payload = {
         'dataset': DATASET_REPO,
         'total_samples': sum(stats.values()),

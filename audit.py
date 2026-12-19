@@ -202,7 +202,9 @@ def evaluate_independent(detector, cases, top_k=3):
         predicted = analysis["language"]
         top = [item["language"] for item in analysis["predictions"]]
         if case["category"] == "mixed":
-            correct = script.get("script") == "mixed" or len(profile) >= 2
+            correct = analysis.get("mixed", script.get("script") == "mixed" or len(profile) >= 2)
+            if correct:
+                predicted = "mixed"
         else:
             correct = predicted == case["language"]
         rows.append({

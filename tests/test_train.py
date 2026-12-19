@@ -184,7 +184,7 @@ def test_train_language_model_saves_confusion_matrix_and_errors(tmp_path, monkey
     assert plotted == [str(output / "confusion_matrix_language.png")]
     summary = (reports / "top_confusions.txt").read_text(encoding="utf-8")
     assert "NAJCZESTSZE POMYLKI" in summary
-    report = (reports / "classification_report_naive_bayes.txt").read_text(encoding="utf-8")
+    report = (reports / "classification_report.txt").read_text(encoding="utf-8")
     assert "NAJCZESTSZE POMYLKI" in report
     import joblib
     metadata = joblib.load(models / "model_metadata.pkl")
@@ -243,7 +243,7 @@ def test_compare_models_ignores_test_labels_absent_from_train(tmp_path, monkeypa
         matrix[20:], ["en", "de", "pl"],
         model_names=["naive_bayes"],
     )
-    assert result["n_test"] == 2
+    assert result["n_validation"] == 2
 
 
 # --- Podprobkowanie --------------------------------------------------------

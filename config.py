@@ -1,9 +1,10 @@
 import os
 
-HF_TOKEN = os.environ.get("HF_TOKEN", "HF_TOKEN")
-os.environ["HF_TOKEN"] = HF_TOKEN
+from runs import BASE_DIR as BASE_DIR
+from runs import resolve_run
 
-OUTPUT_DIR = 'pliki'
+HF_TOKEN = os.environ.get('HF_TOKEN') or None
+OUTPUT_DIR = str(resolve_run().root)
 MODELS_DIR = os.path.join(OUTPUT_DIR, 'models')
 REPORTS_DIR = os.path.join(OUTPUT_DIR, 'reports')
 
@@ -28,8 +29,8 @@ VECTORIZER_FIT_SAMPLES = int(os.environ.get("LD_VECTORIZER_FIT_SAMPLES", 25000))
 # Minimalna dlugosc tekstu przyjmowana do klasyfikacji. Pisma bez odstepow
 # miedzy wyrazami (chinski, japonski, tajski) niosa duzo wiecej informacji na
 # znak, wiec maja nizszy prog.
-MIN_TEXT_LENGTH = 30
-MIN_TEXT_LENGTH_DENSE = 8
+MIN_TEXT_LENGTH = 2
+MIN_TEXT_LENGTH_DENSE = 1
 MIN_TRAIN_TEXT_LENGTH = 50
 MIN_TRAIN_TEXT_LENGTH_DENSE = 20
 
@@ -37,10 +38,10 @@ MIN_TRAIN_TEXT_LENGTH_DENSE = 20
 # 'dense' oznacza pismo bez spacji miedzy wyrazami albo o bardzo duzym
 # repertuarze znakow - takie teksty wymagaja tokenizacji znakowej.
 SCRIPT_INFO = {
-    'latin':      {'name': 'Lacinski', 'dense': False, 'type': 'alfabet'},
+    'latin':      {'name': 'Łaciński', 'dense': False, 'type': 'alfabet'},
     'cyrillic':   {'name': 'Cyrylica', 'dense': False, 'type': 'alfabet'},
     'greek':      {'name': 'Grecki', 'dense': False, 'type': 'alfabet'},
-    'armenian':   {'name': 'Ormianski', 'dense': False, 'type': 'alfabet'},
+    'armenian':   {'name': 'Ormiański', 'dense': False, 'type': 'alfabet'},
     'georgian':   {'name': 'Gruzinski', 'dense': False, 'type': 'alfabet'},
     'hebrew':     {'name': 'Hebrajski', 'dense': False, 'type': 'abdzad'},
     'arabic':     {'name': 'Arabski', 'dense': False, 'type': 'abdzad'},
@@ -62,7 +63,7 @@ SCRIPT_INFO = {
     'myanmar':    {'name': 'Birmanski', 'dense': True, 'type': 'abugida'},
     'tibetan':    {'name': 'Tybetanski', 'dense': True, 'type': 'abugida'},
     'han':        {'name': 'Han (hanzi)', 'dense': True, 'type': 'logograficzne'},
-    'japanese':   {'name': 'Japonski (kanji + kana)', 'dense': True, 'type': 'mieszane'},
+    'japanese':   {'name': 'Japoński (kanji + kana)', 'dense': True, 'type': 'mieszane'},
     'hangul':     {'name': 'Hangul', 'dense': True, 'type': 'alfasylabariusz'},
     'mixed':      {'name': 'Mieszany', 'dense': False, 'type': 'nieokreslony'},
     'unknown':    {'name': 'Nieznany', 'dense': False, 'type': 'nieokreslony'},

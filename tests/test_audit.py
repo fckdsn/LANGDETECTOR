@@ -189,8 +189,8 @@ def test_independent_evaluation_records_rejections_and_mixed_scripts():
 
     rows = evaluate_independent(_Detector(), load_independent_cases(INDEPENDENT))
     summary = summarize_independent(rows)
-    assert summary["short"]["rejected"] >= 1
-    assert summary["word"]["rejected"] >= 1
+    assert summary["short"]["rejected"] == 0
+    assert summary["word"]["rejected"] == 0
     assert summary["similar"]["rejected"] == 0
     assert summary["mixed"]["correct"] == summary["mixed"]["total"]
     assert summary["typo"]["total"] >= 1
@@ -206,8 +206,8 @@ def test_script_probes_cover_latin_cyrillic_and_other_systems():
     gate = script_gate_report("人工智能的快速发展")
     assert gate["script"] == "han"
     assert gate["accepted"] is True
-    assert gate["length"] < min_text_length("latin")
-    assert gate["would_accept_as_latin"] is False
+    assert gate["length"] >= min_text_length("latin")
+    assert gate["would_accept_as_latin"] is True
 
 
 def test_audit_command_checks_structure_without_a_model(monkeypatch):

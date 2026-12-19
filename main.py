@@ -18,7 +18,6 @@ from collections import defaultdict
 
 from config import (
     LANGUAGES,
-    MODELS_DIR,
     SAMPLE_OVERRIDES,
     SAMPLES_PER_LANGUAGE,
     language_name,
@@ -28,16 +27,19 @@ from config import (
 )
 from models import ALL_MODELS, DEFAULT_MODELS, MODEL_REGISTRY
 from predict import TEST_FILE, read_test_cases
+from runs import BASE_DIR, candidates, list_runs, resolve_run
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
-def _load_detector():
+def _load_detector(args=None):
     from predict import LanguageDetector, ModelsNotFoundError
     try:
-        return LanguageDetector()
-    except ModelsNotFoundError as exc:
+        if args is None:
+            return LanguageDetector()
+        return LanguageDetector(resolve_run(args.run).models, args.model, not args.model_only)
+    except (ModelsNotFoundError, ValueError) as exc:
         print(f"\n{exc}")
         return None
 
@@ -45,10 +47,13 @@ def _load_detector():
 # --- Podkomendy --------------------------------------------------------------
 
 def cmd_train(args):
-    from main_train import run_training
-
     languages = args.languages.split(',') if args.languages else None
     models = args.models.split(',') if args.models else None
+    if args.words:
+        from short_train import train_words
+        train_words(models, args.samples or 5000, args.keep_candidates)
+        return 0
+    from main_train import run_training
     run_training(
         languages=languages,
         samples=args.samples,
@@ -60,7 +65,7 @@ def cmd_train(args):
 
 
 def cmd_predict(args):
-    detector = _load_detector()
+    detector = _load_detector(args)
     if detector is None:
         return 1
 
@@ -76,7 +81,7 @@ def cmd_predict(args):
         text = ' '.join(args.text).strip()
 
     if not text:
-        interactive()
+        interactive(detector)
         return 0
 
     _print_analysis(detector.analyze(text, top_k=args.top))
@@ -84,7 +89,7 @@ def cmd_predict(args):
 
 
 def cmd_autotest(args):
-    detector = _load_detector()
+    detector = _load_detector(args)
     if detector is None:
         return 1
 
@@ -140,14 +145,17 @@ def cmd_autotest(args):
 def cmd_report(args):
     import joblib
 
-    path = os.path.join(MODELS_DIR, 'model_metadata.pkl')
+    run = resolve_run(args.run)
+    path = run.models / 'model_metadata.pkl'
     if not os.path.exists(path):
         print("Brak metadanych treningu. Uruchom najpierw: python main.py train")
         return 1
 
     meta = joblib.load(path)
     print("=" * 78)
-    print(" POROWNANIE ALGORYTMOW - OSTATNI TRENING")
+    print(f" PORÓWNANIE ALGORYTMÓW • {run.root.name}")
+    print(f" Zbiór porównania: {meta.get('selection_split', 'test (V3)')}")
+    print(f" Test zwycięzcy: {meta['metrics']['accuracy']:.2%}")
     print("=" * 78)
     print(f" Data:              {meta.get('trained_at', 'n/d')}")
     print(f" Liczba jezykow:    {meta.get('n_classes', 'n/d')}")
@@ -163,7 +171,7 @@ def cmd_report(args):
     if leakage:
         print(f" random_state:      {meta.get('random_state', leakage.get('random_state', 'n/d'))}")
         print(f" TF-IDF uczony na:  {meta.get('vectorizer_fit_on', 'n/d')}")
-        print(f" Kalibracja SVM:    {meta.get('svm_calibration', 'n/d')}")
+        print(f" Skala wyniku:      {meta.get('confidence_kind', 'stały mnożnik SVM')}")
         print(f" Usuniete kopie testu: dokladne {leakage.get('exact_removed', 0)}, "
               f"bliskie {leakage.get('near_removed', 0)}")
     confusions = meta.get("top_confusions") or []
@@ -265,7 +273,7 @@ def cmd_audit(args):
     for name in REQUIRED_CATEGORIES:
         bucket = summary.get(name, {"total": 0, "correct": 0, "rejected": 0})
         print(f"  {name:<10} {bucket['correct']}/{bucket['total']} "
-              f"poprawnych, odrzuconych przez prog dlugosci: {bucket['rejected']}")
+              f"poprawnych, bez rozpoznania: {bucket['rejected']}")
     print("\n Szczegoly")
     for row in rows:
         status = "OK" if row["correct"] else ("KROTKI" if row["rejected"] else "FAIL")
@@ -304,6 +312,15 @@ def cmd_models(args):
     return 0
 
 
+def cmd_runs(args):
+    for i, run in enumerate(list_runs()):
+        info = run.metadata()
+        names = candidates(run.models, info['best_algorithm'])
+        print('*' if i == 0 else ' ', run.root.name, info['source'], '·', info['n_languages'])
+        print('    ' + ', '.join(names))
+    return 0
+
+
 def cmd_gui(args):
     from gui import launch
     launch()
@@ -325,8 +342,13 @@ def build_parser():
                        help='lista kodow jezykow rozdzielona przecinkami')
     train.add_argument('--models', default=None,
                        help="algorytmy do porownania albo zestaw: default, fast, all")
-    train.add_argument('--keep-candidates', action='store_true',
-                       help='zachowaj na dysku wszystkie porownywane modele')
+    train.add_argument('--words', action='store_true', help='lokalny trening słów PL / EN / RU')
+    storage = train.add_mutually_exclusive_group()
+    storage.add_argument('--keep-candidates', dest='keep_candidates', action='store_true', default=True,
+                         help='zapisz wszystkie modele (domyślnie)')
+    storage.add_argument('--best-only', dest='keep_candidates', action='store_false',
+                         help='zachowaj wyłącznie zwycięzcę')
+
     train.add_argument('--no-eda', action='store_true', help='pomin analize eksploracyjna')
     train.set_defaults(func=cmd_train)
 
@@ -340,9 +362,16 @@ def build_parser():
     autotest.add_argument('--file', default=TEST_FILE)
     autotest.set_defaults(func=cmd_autotest)
 
-    sub.add_parser('report', help='tabela porownania algorytmow').set_defaults(func=cmd_report)
+    report = sub.add_parser('report', help='raport z wybranego treningu')
+    report.set_defaults(func=cmd_report)
+    for cmd in (predict, autotest, report):
+        cmd.add_argument('--run', help='identyfikator z polecenia runs')
+    for cmd in (predict, autotest):
+        cmd.add_argument('--model', help='nazwa zapisanego algorytmu')
+        cmd.add_argument('--model-only', action='store_true', help='bez słownika i filtru pisma')
+    sub.add_parser('runs', help='zapisane treningi i modele').set_defaults(func=cmd_runs)
     audit = sub.add_parser('audit', help='kontrola pisma i zestawu spoza OSCAR')
-    audit.add_argument('--file', default='independent_cases.txt')
+    audit.add_argument('--file', default=str(BASE_DIR / 'independent_cases.txt'))
     audit.set_defaults(func=cmd_audit)
     sub.add_parser('languages', help='lista jezykow wedlug pisma').set_defaults(func=cmd_languages)
     sub.add_parser('models', help='lista algorytmow').set_defaults(func=cmd_models)

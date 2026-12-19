@@ -7,7 +7,6 @@ balanced accuracy, top-3 accuracy oraz czasy treningu i predykcji.
 """
 
 import os
-import shutil
 import sys
 import time
 import warnings
@@ -19,6 +18,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from scipy.sparse import csr_matrix, hstack
+from sklearn.dummy import DummyClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import (
     accuracy_score,
@@ -34,7 +34,8 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import LabelEncoder, label_binarize
 
-from audit import top_confusions
+from audit import top_confusions, write_json
+from calibration import fit_temperature
 from config import (
     CHAR_NGRAM_RANGE,
     LANGUAGE_INFO,
@@ -59,9 +60,6 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 CANDIDATES_DIR = os.path.join(MODELS_DIR, 'candidates')
-
-for _directory in (OUTPUT_DIR, MODELS_DIR, REPORTS_DIR, CANDIDATES_DIR):
-    os.makedirs(_directory, exist_ok=True)
 
 # Jezyki pokazywane na krzywych ROC - reprezentanci roznych pism i rodzin.
 ROC_PRIORITY = ('en', 'de', 'pl', 'ru', 'zh', 'ja', 'ko', 'hi', 'ar', 'th', 'el', 'he')
@@ -117,7 +115,7 @@ def _stratified_subsample(texts, labels, max_total, random_state=RANDOM_STATE):
     return [texts[i] for i in selected]
 
 
-def extract_features(texts, labels=None):
+def extract_features(texts, labels=None, feature_limits=None):
     """Buduje macierz cech TF-IDF. ``texts`` to wylacznie zbior treningowy.
 
     Test przekazuje sie pozniej do ``transform_features``: slownik n-gramow i IDF
@@ -129,6 +127,7 @@ def extract_features(texts, labels=None):
     _header("EKSTRAKCJA CECH (TYLKO ZBIOR TRENINGOWY)")
     print(f"  Liczba tekstow treningowych: {len(texts)}")
 
+    char_limit, word_limit = feature_limits or (MAX_CHAR_FEATURES, MAX_WORD_FEATURES)
     fit_texts = _stratified_subsample(texts, labels, VECTORIZER_FIT_SAMPLES)
     if len(fit_texts) < len(texts):
         print(f"  Slownik n-gramow budowany na podprobce: {len(fit_texts)} tekstow")
@@ -142,7 +141,7 @@ def extract_features(texts, labels=None):
     char_vectorizer = TfidfVectorizer(
         analyzer='char',
         ngram_range=CHAR_NGRAM_RANGE,
-        max_features=MAX_CHAR_FEATURES,
+        max_features=char_limit,
         sublinear_tf=True,
         lowercase=True,
         min_df=min_df,
@@ -158,10 +157,10 @@ def extract_features(texts, labels=None):
         analyzer='word',
         token_pattern=WORD_TOKEN_PATTERN,
         ngram_range=WORD_NGRAM_RANGE,
-        max_features=MAX_WORD_FEATURES,
+        max_features=word_limit,
         sublinear_tf=True,
         lowercase=True,
-        min_df=min_df,
+        min_df=1 if all(' ' not in t for t in texts) else min_df,
         dtype=np.float32,
     )
     word_vectorizer.fit(fit_texts)
@@ -271,7 +270,7 @@ def evaluate_predictions(y_true, y_pred, y_proba=None, n_classes=None):
             y_true, y_proba, k=3, labels=list(range(n_classes))
         )
     else:
-        metrics['top3_accuracy'] = metrics['accuracy']
+        metrics['top3_accuracy'] = 1.0 if y_proba is not None else metrics['accuracy']
     return metrics
 
 
@@ -345,6 +344,8 @@ def _plot_roc_curves(y_test, y_proba, classes, output_dir=OUTPUT_DIR):
         return {}
 
     y_test_bin = label_binarize(y_test, classes=range(n_classes))
+    if n_classes == 2:
+        y_test_bin = np.column_stack((1 - y_test_bin[:, 0], y_test_bin[:, 0]))
     class_list = list(classes)
     auc_scores = {}
 
@@ -524,29 +525,32 @@ def _encode_fixed_split(y_train, y_test):
     return label_encoder, y_train_enc, y_test_enc, mask
 
 
-def compare_models(X_train, y_train, X_test, y_test, model_names=None,
-                   keep_candidates=False):
-    """Trenuje kazdy algorytm na tym samym train i ocenia na tym samym tescie."""
+def compare_models(X_train, y_train, X_validation, y_validation, model_names=None,
+                   keep_candidates=True, run=None):
+    """Trenuje kazdy algorytm na tym samym train i ocenia na wspólnej walidacji."""
+    reports = run.reports / "validation" if run else REPORTS_DIR
+    candidates = run.models / "candidates" if run else CANDIDATES_DIR
+    charts = run.charts if run else OUTPUT_DIR
     model_names = resolve_model_names(model_names)
 
     _header("POROWNANIE ALGORYTMOW UCZENIA MASZYNOWEGO")
 
-    label_encoder, y_train_enc, y_test_enc, mask = _encode_fixed_split(y_train, y_test)
+    label_encoder, y_train_enc, y_validation_enc, mask = _encode_fixed_split(y_train, y_validation)
     if not mask.all():
-        missing = sorted({label for label, keep in zip(y_test, mask) if not keep})
+        missing = sorted({label for label, keep in zip(y_validation, mask) if not keep})
         print(f"  Pominieto klasy nieobecne w train: {', '.join(missing)}")
-        X_test = X_test[mask]
-    if X_test.shape[0] == 0:
-        raise RuntimeError("Zbior testowy nie zawiera klas obecnych w treningu.")
+        X_validation = X_validation[mask]
+    if X_validation.shape[0] == 0:
+        raise RuntimeError("Zbior walidacyjny nie zawiera klas obecnych w treningu.")
 
     classes = list(label_encoder.classes_)
     n_classes = len(classes)
     y_train = y_train_enc
-    y_test = y_test_enc
+    y_validation = y_validation_enc
 
     print(f"  Klasy:             {n_classes}")
     print(f"  Zbior treningowy:  {X_train.shape[0]} probek")
-    print(f"  Zbior testowy:     {X_test.shape[0]} probek")
+    print(f"  Zbior walidacyjny:     {X_validation.shape[0]} probek")
     print(f"  Cechy:             {X_train.shape[1]}")
     print(f"  Algorytmy:         {', '.join(model_names)}")
     print("  Podzial:           wspolny dla wszystkich modeli, random_state="
@@ -567,16 +571,18 @@ def compare_models(X_train, y_train, X_test, y_test, model_names=None,
             train_time = time.time() - start
 
             start = time.time()
-            y_pred = model.predict(X_test)
-            y_proba = model.predict_proba(X_test)
+            y_pred = model.predict(X_validation)
+            y_proba = model.predict_proba(X_validation)
             predict_time = time.time() - start
         except (MemoryError, ValueError) as exc:
             print(f"      POMINIETO - trening nieudany: {str(exc)[:120]}")
             continue
 
-        metrics = evaluate_predictions(y_test, y_pred, y_proba, n_classes)
+        metrics = evaluate_predictions(y_validation, y_pred, y_proba, n_classes)
         row = {
             'model': name,
+            'evaluation_split': 'validation',
+            'temperature': fit_temperature(y_proba, y_validation),
             'label': spec.label,
             'family': spec.family,
             'train_time': train_time,
@@ -593,16 +599,16 @@ def compare_models(X_train, y_train, X_test, y_test, model_names=None,
               f"Top-3: {metrics['top3_accuracy']:.4f} | "
               f"trening: {train_time:.1f}s, predykcja: {predict_time:.1f}s")
 
-        report_path = os.path.join(REPORTS_DIR, f'classification_report_{name}.txt')
+        report_path = os.path.join(reports, f'classification_report_{name}.txt')
         with open(report_path, 'w', encoding='utf-8') as handle:
             handle.write(f"{spec.label} - raport klasyfikacji per jezyk\n")
             handle.write("=" * 70 + "\n\n")
             handle.write(classification_report(
-                y_test, y_pred, labels=range(n_classes),
+                y_validation, y_pred, labels=range(n_classes),
                 target_names=classes, zero_division=0
             ))
 
-        candidate_path = os.path.join(CANDIDATES_DIR, f'{name}.pkl')
+        candidate_path = os.path.join(candidates, f'{name}.pkl')
         joblib.dump(model, candidate_path, compress=3)
 
         if best is None or metrics['f1_weighted'] > best['metrics']['f1_weighted']:
@@ -622,14 +628,14 @@ def compare_models(X_train, y_train, X_test, y_test, model_names=None,
         raise RuntimeError("Zaden z wybranych algorytmow nie zakonczyl treningu.")
 
     results.sort(key=lambda row: row['f1_weighted'], reverse=True)
-    _plot_model_comparison(results)
-    _write_comparison_report(results, n_classes, X_train.shape, X_test.shape[0])
+    _plot_model_comparison(results, charts)
+    _write_comparison_report(results, n_classes, X_train.shape, X_validation.shape[0], reports)
 
     best['model'] = joblib.load(best['path'])
     if not keep_candidates:
         for row in results:
             if row['model'] != best['name']:
-                candidate = os.path.join(CANDIDATES_DIR, f"{row['model']}.pkl")
+                candidate = os.path.join(candidates, f"{row['model']}.pkl")
                 if os.path.exists(candidate):
                     os.remove(candidate)
 
@@ -638,16 +644,16 @@ def compare_models(X_train, y_train, X_test, y_test, model_names=None,
         'best': best,
         'label_encoder': label_encoder,
         'classes': classes,
-        'y_test': y_test,
+        'y_validation': y_validation,
         'n_train': X_train.shape[0],
-        'n_test': X_test.shape[0],
+        'n_validation': X_validation.shape[0],
         'n_features': X_train.shape[1],
     }
 
 
-def _write_comparison_report(results, n_classes, train_shape, n_test):
+def _write_comparison_report(results, n_classes, train_shape, n_validation, reports):
     frame = pd.DataFrame(results)
-    csv_path = os.path.join(REPORTS_DIR, 'model_comparison.csv')
+    csv_path = os.path.join(reports, 'model_comparison.csv')
     frame.to_csv(csv_path, index=False, encoding='utf-8')
 
     columns = [
@@ -669,7 +675,7 @@ def _write_comparison_report(results, n_classes, train_shape, n_test):
         f"Data:              {pd.Timestamp.now():%Y-%m-%d %H:%M:%S}",
         f"Liczba klas:       {n_classes}",
         f"Zbior treningowy:  {train_shape[0]} probek",
-        f"Zbior testowy:     {n_test} probek",
+        f"Zbior walidacyjny:     {n_validation} probek",
         f"Liczba cech:       {train_shape[1]}",
         "",
         "-" * 70,
@@ -693,7 +699,7 @@ def _write_comparison_report(results, n_classes, train_shape, n_test):
     lines.append("jednakowo - rozbieznosc miedzy nimi wskazuje na problemy z jezykami")
     lines.append("o mniejszej liczbie probek.")
 
-    txt_path = os.path.join(REPORTS_DIR, 'model_comparison.txt')
+    txt_path = os.path.join(reports, 'model_comparison.txt')
     with open(txt_path, 'w', encoding='utf-8') as handle:
         handle.write("\n".join(lines))
 
@@ -705,20 +711,33 @@ def _write_comparison_report(results, n_classes, train_shape, n_test):
 # --- Model jezyka ------------------------------------------------------------
 
 def train_language_model(X_train, y_train, X_test, y_test, model_names=None,
-                         keep_candidates=False, leakage_report=None):
-    """Porownuje algorytmy na ustalonym podziale i zapisuje najlepszy model."""
+                         keep_candidates=True, leakage_report=None, validation=None, run=None):
+    """Wybór na walidacji, pojedyncza ocena zwycięzcy na teście."""
+    models = run.models if run else MODELS_DIR
+    reports = run.reports / 'test' if run else REPORTS_DIR
+    charts = run.charts if run else OUTPUT_DIR
+    if validation is None:
+        fit, val = validation_indices(y_train)
+        validation = X_train[val], np.asarray(y_train)[val]
+        X_train, y_train = X_train[fit], np.asarray(y_train)[fit]
     comparison = compare_models(
-        X_train, y_train, X_test, y_test,
-        model_names=model_names,
-        keep_candidates=keep_candidates,
+        X_train, y_train, *validation, model_names=model_names,
+        keep_candidates=keep_candidates, run=run,
     )
-
     best = comparison['best']
     classes = comparison['classes']
-    y_test = comparison['y_test']
+    encoder = comparison['label_encoder']
+    known = np.isin(y_test, classes)
+    X_test = X_test[known]
+    if not X_test.shape[0]:
+        raise ValueError('Brak wspólnych klas w zbiorze testowym.')
+    y_test = encoder.transform(np.asarray(y_test)[known])
+    best['y_pred'] = best['model'].predict(X_test)
+    best['y_proba'] = best['model'].predict_proba(X_test)
+    comparison['n_test'] = len(y_test)
 
     _header(f"EWALUACJA NAJLEPSZEGO MODELU: {best['label']}")
-    metrics = best['metrics']
+    metrics = evaluate_predictions(y_test, best['y_pred'], best['y_proba'], len(classes))
     print(f"  Accuracy:           {metrics['accuracy']:.4f} ({metrics['accuracy'] * 100:.2f}%)")
     print(f"  Balanced accuracy:  {metrics['balanced_accuracy']:.4f}")
     print(f"  Precision (wazone): {metrics['precision_weighted']:.4f}")
@@ -731,7 +750,7 @@ def train_language_model(X_train, y_train, X_test, y_test, model_names=None,
         y_test, best['y_pred'], labels=range(len(classes)),
         target_names=classes, zero_division=0
     )
-    report_path = os.path.join(OUTPUT_DIR, 'classification_report.txt')
+    report_path = os.path.join(reports, 'classification_report.txt')
     with open(report_path, 'w', encoding='utf-8') as handle:
         handle.write("=" * 70 + "\n")
         handle.write("RAPORT KLASYFIKACJI - MODEL DETEKCJI JEZYKA\n")
@@ -754,10 +773,10 @@ def train_language_model(X_train, y_train, X_test, y_test, model_names=None,
     _plot_confusion_matrix(
         y_test, best['y_pred'], classes,
         f'Macierz pomylek - detekcja jezyka ({best["label"]})',
-        os.path.join(OUTPUT_DIR, 'confusion_matrix_language.png'),
+        os.path.join(charts, 'confusion_matrix_language.png'),
     )
     confusions = top_confusions(y_test, best['y_pred'], classes)
-    confusion_path = os.path.join(REPORTS_DIR, 'top_confusions.txt')
+    confusion_path = os.path.join(reports, 'top_confusions.txt')
     with open(confusion_path, 'w', encoding='utf-8') as handle:
         handle.write("NAJCZESTSZE POMYLKI KLASYFIKACJI\n")
         handle.write("=" * 70 + "\n")
@@ -769,7 +788,7 @@ def train_language_model(X_train, y_train, X_test, y_test, model_names=None,
     if confusions:
         preview = ", ".join(f"{src}->{dst} ({count})" for count, src, dst in confusions[:5])
         print(f"    {preview}")
-    best_report = os.path.join(REPORTS_DIR, f"classification_report_{best['name']}.txt")
+    best_report = report_path
     with open(best_report, 'a', encoding='utf-8') as handle:
         handle.write("\nNAJCZESTSZE POMYLKI\n")
         if not confusions:
@@ -777,16 +796,29 @@ def train_language_model(X_train, y_train, X_test, y_test, model_names=None,
         for count, source, target in confusions:
             handle.write(f"{count:>6}  {source} -> {target}\n")
 
-    _plot_per_language_f1(y_test, best['y_pred'], classes)
-    _plot_roc_curves(y_test, best['y_proba'], classes)
+    _plot_per_language_f1(y_test, best['y_pred'], classes, charts)
+    _plot_roc_curves(y_test, best['y_proba'], classes, charts)
 
-    joblib.dump(best['model'], os.path.join(MODELS_DIR, 'language_model.pkl'), compress=3)
-    joblib.dump(comparison['label_encoder'], os.path.join(MODELS_DIR, 'language_encoder.pkl'))
+    if run:
+        write_json({'model': best['name'], 'metrics': metrics, 'samples': len(y_test),
+                    'mode': 'base_classifier'}, run.reports / 'test' / 'metrics.json')
+    # The candidate is already serialized. Promote the winning file instead of
+    # keeping a second copy, which can be several gigabytes for large forests.
+    if run:
+        os.replace(best['path'], run.models / 'language_model.pkl')
+    else:
+        joblib.dump(best['model'], os.path.join(models, 'language_model.pkl'), compress=3)
+    joblib.dump(comparison['label_encoder'], os.path.join(models, 'language_encoder.pkl'))
     joblib.dump(
         {
             'algorithm': best['name'],
             'label': best['label'],
             'metrics': metrics,
+            'selection_split': 'validation',
+            'metrics_split': 'test',
+            'validation_metrics': best['metrics'],
+            'confidence_kind': 'temperature_on_validation_before_lexicon',
+            'n_validation': comparison['n_validation'],
             'comparison': comparison['results'],
             'n_classes': len(classes),
             'trained_at': pd.Timestamp.now().isoformat(),
@@ -799,16 +831,16 @@ def train_language_model(X_train, y_train, X_test, y_test, model_names=None,
                 for count, source, target in confusions
             ],
         },
-        os.path.join(MODELS_DIR, 'model_metadata.pkl'),
+        os.path.join(models, 'model_metadata.pkl'),
     )
-    print(f"  Model zapisany w: {MODELS_DIR}/language_model.pkl")
+    print(f"  Model zapisany w: {models}/language_model.pkl")
 
     return best['model'], comparison['label_encoder'], metrics, comparison['results']
 
 
 # --- Model pisma -------------------------------------------------------------
 
-def train_script_model(X_train, y_train, X_test, y_test, model_name='logistic_regression'):
+def train_script_model(X_train, y_train, X_test, y_test, model_name='logistic_regression', run=None):
     """Osobny klasyfikator pisma na tym samym podziale co model jezyka.
 
     Domyslnie regresja logistyczna, a nie SVM: rozpoznanie pisma jest zadaniem
@@ -816,6 +848,9 @@ def train_script_model(X_train, y_train, X_test, y_test, model_name='logistic_re
     prawdopodobienstwa nadajace sie do pokazania uzytkownikowi. Softmax na
     marginesach SVM bylby dla 27 klas rozmyty i mylacy w interfejsie.
     """
+    models = run.models if run else MODELS_DIR
+    reports = run.reports / 'test' if run else REPORTS_DIR
+    charts = run.charts if run else OUTPUT_DIR
     _header("TRENOWANIE MODELU PISMA (ALFABETU)")
 
     label_encoder, y_train_enc, y_test_enc, mask = _encode_fixed_split(y_train, y_test)
@@ -829,7 +864,7 @@ def train_script_model(X_train, y_train, X_test, y_test, model_name='logistic_re
     spec = get_spec(model_name)
     print(f"  Algorytm: {spec.label}")
     start = time.time()
-    model = build_model(model_name)
+    model = (build_model(model_name) if len(classes) > 1 else DummyClassifier(strategy='prior'))
     model.fit(X_train, y_train)
     print(f"  Wytrenowano w {time.time() - start:.1f}s")
 
@@ -845,11 +880,11 @@ def train_script_model(X_train, y_train, X_test, y_test, model_name='logistic_re
     _plot_confusion_matrix(
         y_test, y_pred, classes,
         'Macierz pomylek - rozpoznawanie pisma',
-        os.path.join(OUTPUT_DIR, 'confusion_matrix_script.png'),
+        os.path.join(charts, 'confusion_matrix_script.png'),
         cmap='Reds',
     )
 
-    report_path = os.path.join(REPORTS_DIR, 'classification_report_script.txt')
+    report_path = os.path.join(reports, 'classification_report_script.txt')
     with open(report_path, 'w', encoding='utf-8') as handle:
         handle.write("RAPORT KLASYFIKACJI - MODEL PISMA\n")
         handle.write("=" * 70 + "\n\n")
@@ -858,44 +893,77 @@ def train_script_model(X_train, y_train, X_test, y_test, model_name='logistic_re
             target_names=classes, zero_division=0
         ))
 
-    joblib.dump(model, os.path.join(MODELS_DIR, 'script_model.pkl'), compress=3)
-    joblib.dump(label_encoder, os.path.join(MODELS_DIR, 'script_encoder.pkl'))
-    print(f"  Model pisma zapisany w: {MODELS_DIR}/script_model.pkl")
+    joblib.dump(model, os.path.join(models, 'script_model.pkl'), compress=3)
+    joblib.dump(label_encoder, os.path.join(models, 'script_encoder.pkl'))
+    print(f"  Model pisma zapisany w: {models}/script_model.pkl")
 
     return model, label_encoder, metrics
 
 
 # --- Pelny potok -------------------------------------------------------------
 
+def validation_indices(labels):
+    """25% pozostałych danych (około 20% całego korpusu), osobno dla każdego języka."""
+    rng = np.random.default_rng(RANDOM_STATE)
+    groups = {}
+    for i, label in enumerate(labels):
+        groups.setdefault(label, []).append(i)
+    fit, val = [], []
+    for label in sorted(groups):
+        order = rng.permutation(groups[label]).tolist()
+        n = max(1, round(len(order) / 4)) if len(order) > 1 else 0
+        val.extend(order[:n])
+        fit.extend(order[n:])
+    if len(groups) < 2 or not val:
+        raise ValueError('Do walidacji potrzeba co najmniej dwóch języków i kilku próbek.')
+    rng.shuffle(fit)
+    rng.shuffle(val)
+    return fit, val
+
+
 def train_complete_model(train_texts, train_labels, train_scripts,
                          test_texts, test_labels, test_scripts,
-                         model_names=None, keep_candidates=False, run_eda=True,
-                         leakage_report=None):
+                         model_names=None, keep_candidates=True, run_eda=True,
+                         leakage_report=None, run=None, feature_limits=None):
+    from audit import class_balance, purge_test_leaks
+
     _header("PELNY TRENING SYSTEMU DETEKCJI JEZYKA I PISMA")
     start_time = pd.Timestamp.now()
-    print("  TF-IDF i slownik n-gramow ucza sie wylacznie na zbiorze treningowym.")
+    models = run.models if run else MODELS_DIR
+    charts = run.charts if run else OUTPUT_DIR
+    fit, val = validation_indices(train_labels)
 
+    def subset(indices):
+        return tuple([seq[i] for i in indices] for seq in (train_texts, train_labels, train_scripts))
+
+    val_texts, val_labels, val_scripts = subset(val)
+    train_texts, train_labels, train_scripts = subset(fit)
+    val_texts, val_labels, _, removed = purge_test_leaks(
+        train_texts, val_texts, val_labels, val_scripts)
+    if not val_texts:
+        raise ValueError('Brak niezależnych próbek walidacyjnych po usunięciu kopii.')
+    audit = dict(leakage_report or {})
+    audit.update(n_train=len(train_labels), n_validation=len(val_labels), n_test=len(test_labels),
+                 balance=class_balance(train_labels), validation_removed=removed,
+                 selection_split='validation', random_state=RANDOM_STATE, vectorizer_fit_on='train',
+                 validation_counts=dict(Counter(val_labels)), test_counts=dict(Counter(test_labels)))
+    if run:
+        write_json(audit, run.reports / 'data' / 'leakage_audit.json')
     if run_eda:
-        perform_eda(train_texts, train_labels, train_scripts)
-
-    X_train, vectorizers = extract_features(train_texts, train_labels)
+        perform_eda(train_texts, train_labels, train_scripts, charts)
+    X_train, vectorizers = extract_features(train_texts, train_labels, feature_limits)
+    X_validation = transform_features(vectorizers, val_texts)
     X_test = transform_features(vectorizers, test_texts)
-
     lang_model, lang_encoder, lang_metrics, comparison = train_language_model(
-        X_train, train_labels, X_test, test_labels,
-        model_names=model_names,
-        keep_candidates=keep_candidates,
-        leakage_report=leakage_report,
+        X_train, train_labels, X_test, test_labels, model_names=model_names,
+        keep_candidates=keep_candidates, leakage_report=audit,
+        validation=(X_validation, val_labels), run=run,
     )
     script_model, script_encoder, script_metrics = train_script_model(
-        X_train, train_scripts, X_test, test_scripts,
+        X_train, train_scripts, X_test, test_scripts, run=run,
     )
-
-    joblib.dump(vectorizers, os.path.join(MODELS_DIR, 'vectorizers.pkl'), compress=3)
-    joblib.dump(LANGUAGE_INFO, os.path.join(MODELS_DIR, 'language_info.pkl'))
-
-    if not keep_candidates and os.path.isdir(CANDIDATES_DIR) and not os.listdir(CANDIDATES_DIR):
-        shutil.rmtree(CANDIDATES_DIR, ignore_errors=True)
+    joblib.dump(vectorizers, os.path.join(models, 'vectorizers.pkl'), compress=3)
+    joblib.dump(LANGUAGE_INFO, os.path.join(models, 'language_info.pkl'))
 
     training_time = (pd.Timestamp.now() - start_time).total_seconds()
 
@@ -913,15 +981,8 @@ def train_complete_model(train_texts, train_labels, train_scripts,
     print(f"    Accuracy:         {script_metrics['accuracy']:.2%}")
     print(f"    F1-score:         {script_metrics['f1_weighted']:.2%}")
 
-    print("\n  PLIKI WYNIKOWE:")
-    for name in ('eda_analysis.png', 'model_comparison.png', 'confusion_matrix_language.png',
-                 'confusion_matrix_script.png', 'f1_per_language.png', 'roc_curves.png',
-                 'roc_curves_combined.png', 'classification_report.txt'):
-        print(f"    {os.path.join(OUTPUT_DIR, name)}")
-    print(f"    {REPORTS_DIR}/model_comparison.csv (+ raporty per algorytm)")
-    print(f"    {MODELS_DIR}/language_model.pkl, script_model.pkl, vectorizers.pkl")
-
-    print("\n  >> Trening zakonczony pomyslnie!")
+    if run:
+        print(f"  Wyniki i raporty: {run.root}")
 
     return {
         'best_algorithm': comparison[0]['model'],

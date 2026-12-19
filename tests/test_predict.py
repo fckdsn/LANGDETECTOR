@@ -20,9 +20,9 @@ AR_TEXT = "الصحيفة العربية تنشر أخبار القاهرة وب
 
 # --- Kontrakt predict() -----------------------------------------------------
 
-def test_predict_returns_none_for_short_text():
+def test_predict_returns_none_for_no_letters():
     detector = LanguageDetector.__new__(LanguageDetector)
-    lang, conf, preds = detector.predict(SHORT_TEXT)
+    lang, conf, preds = detector.predict("123 .!?")
     assert lang is None
     assert conf == 0
     assert preds == []
@@ -74,14 +74,9 @@ def test_predict_handles_complex_scripts(minimal_models, text, expected):
     assert conf > 0
 
 
-def test_misread_latin_rejects_short_han(monkeypatch):
-    """Bledne pismo lacinskie podnosi prog i odrzuca krotki tekst chinski."""
-    detector = LanguageDetector.__new__(LanguageDetector)
-    monkeypatch.setattr("predict.detect_script", lambda text: "latin")
-    lang, conf, preds = detector.predict("人工智能的快速发展")
-    assert lang is None
-    assert conf == 0
-    assert preds == []
+def test_short_latin_and_cyrillic_are_accepted(minimal_models):
+    assert minimal_models.predict("Hello")[0] == "en"
+    assert minimal_models.predict("Привет")[0] == "ru"
 
 
 def test_short_cjk_text_is_accepted(minimal_models):
@@ -91,9 +86,9 @@ def test_short_cjk_text_is_accepted(minimal_models):
     assert preds
 
 
-def test_short_latin_text_is_rejected(minimal_models):
+def test_short_latin_text_is_supported(minimal_models):
     lang, _, _ = minimal_models.predict("short one")
-    assert lang is None
+    assert lang is not None
 
 
 # --- Rozpoznawanie pisma ----------------------------------------------------

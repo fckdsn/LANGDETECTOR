@@ -1,6 +1,5 @@
-﻿"""Orkiestracja treningu: podzial surowych danych, czyszczenie, trening."""
+"""Orkiestracja treningu: podzial surowych danych, czyszczenie, trening."""
 
-import os
 import sys
 
 from audit import (
@@ -8,18 +7,16 @@ from audit import (
     dedupe_rows,
     purge_test_leaks,
     split_records,
-    write_json,
 )
 from config import (
     LANGUAGES,
     MAX_TEXT_CHARS,
-    OUTPUT_DIR,
     RANDOM_STATE,
-    REPORTS_DIR,
     language_script,
     min_text_length,
 )
 from preprocess import clean_text, script_share
+from runs import Run
 from train import train_complete_model
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -94,13 +91,13 @@ def prepare_samples(records, min_script_share=MIN_SCRIPT_SHARE):
     return texts, labels, scripts, stats
 
 
-def load_records(languages=None, samples=None):
+def load_records(languages=None, samples=None, report_dir=None):
     from data_loader import load_multiple_languages
 
     print("=" * 70)
     print("POBIERANIE DANYCH")
     print("=" * 70)
-    records = load_multiple_languages(languages or LANGUAGES, samples)
+    records = load_multiple_languages(languages or LANGUAGES, samples, report_dir=report_dir, write_report=report_dir is not None)
     if not records:
         raise RuntimeError(
             "Nie pobrano zadnych danych. Sprawdz token HF_TOKEN i polaczenie z siecia."
@@ -186,24 +183,20 @@ def build_training_splits(records):
 
 
 def run_training(languages=None, samples=None, model_names=None,
-                 keep_candidates=False, run_eda=True):
-    records = load_records(languages, samples)
+                 keep_candidates=True, run_eda=True):
+    run = Run.create()
+    records = load_records(languages, samples, run.reports / 'data')
     (train_texts, train_labels, train_scripts,
      test_texts, test_labels, test_scripts, report) = build_training_splits(records)
-    os.makedirs(REPORTS_DIR, exist_ok=True)
-    report_path = os.path.join(REPORTS_DIR, "leakage_audit.json")
-    write_json(report, report_path)
-    print(f"  Raport kontroli: {report_path}")
-
     results = train_complete_model(
         train_texts, train_labels, train_scripts,
         test_texts, test_labels, test_scripts,
         model_names=model_names,
         keep_candidates=keep_candidates,
         run_eda=run_eda,
-        leakage_report=report,
+        leakage_report=report, run=run,
     )
-    print(f"\nWszystkie pliki wynikowe w katalogu '{OUTPUT_DIR}/'")
+    run.finish('OSCAR · V4', results)
     return results
 
 

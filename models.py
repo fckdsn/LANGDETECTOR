@@ -19,16 +19,10 @@ from config import RANDOM_STATE
 
 
 class SoftmaxSVC(BaseEstimator, ClassifierMixin):
-    """Liniowy SVM z rozkladem prawdopodobienstwa.
+    """Uncalibrated softmax of SVM margins. Historical temperature is a multiplier.
 
-    ``LinearSVC`` skaluje sie na rzadkich macierzach o dziesiatkach tysiecy
-    cech, ale nie udostepnia ``predict_proba``. Kalibracja Platta
-    (``CalibratedClassifierCV``) wymagalaby walidacji krzyzowej dla kazdej z
-    ~100 klas, dlatego marginesy decyzyjne przeliczamy funkcja softmax.
-    Temperatura jest stala (nie estymujemy jej na zbiorze testowym ani na
-    etykietach), wiec kalibracja nie ma wycieku. Wynik jest monotoniczny wobec
-    marginesow, wiec ranking klas i krzywe ROC sa identyczne jak dla surowego
-    SVM, a interfejs pozostaje zgodny z reszta modeli.
+    V4 estimates a separate divisor on the validation predictions, stored
+    per algorithm in metadata. Legacy classifiers work without it.
     """
 
     def __init__(self, C=1.0, temperature=2.0, class_weight=None,
@@ -141,7 +135,7 @@ MODEL_REGISTRY = {
     ),
     'mlp': ModelSpec(
         name='mlp',
-        label='Siec neuronowa (MLP 256)',
+        label='Sieć neuronowa (MLP 256)',
         family='Siec neuronowa',
         builder=MLPClassifier,
         defaults={
@@ -161,7 +155,7 @@ MODEL_REGISTRY = {
     ),
     'mlp_deep': ModelSpec(
         name='mlp_deep',
-        label='Siec neuronowa (MLP 512-256)',
+        label='Sieć neuronowa (MLP 512-256)',
         family='Siec neuronowa',
         builder=MLPClassifier,
         defaults={
